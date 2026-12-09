@@ -129,6 +129,10 @@ type DB struct {
 	bannedNamespaces *lockedKeys
 	threshold        *vlogThreshold
 
+	// tenantClears coordinates online atomic tenant clears (see tenant.go).
+	tenantClears     *tenantClearRegistry
+	tenantClearLocks *keyedMutex
+
 	pub        *publisher
 	registry   *KeyRegistry
 	blockCache *ristretto.Cache[[]byte, *table.Block]
@@ -260,6 +264,8 @@ func Open(opt Options) (*DB, error) {
 		pub:              newPublisher(),
 		allocPool:        z.NewAllocatorPool(8),
 		bannedNamespaces: &lockedKeys{keys: make(map[uint64]struct{})},
+		tenantClears:     newTenantClearRegistry(),
+		tenantClearLocks: newKeyedMutex(),
 		threshold:        initVlogThreshold(&opt),
 	}
 

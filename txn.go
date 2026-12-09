@@ -255,6 +255,11 @@ type Txn struct {
 	discarded    bool
 	doneRead     bool
 	update       bool // update is used to conditionally keep track of reads.
+
+	// tenantClear is non-nil when this transaction is the single atomic
+	// tenant-clear transaction created by DB.DropTenant. It drives the
+	// prefix conflict/race coordination in commitAndSend.
+	tenantClear *tenantClearMeta
 }
 
 type pendingWritesIterator struct {
@@ -527,10 +532,37 @@ func (txn *Txn) commitAndSend() (func() error, error) {
 	orc.writeChLock.Lock()
 	defer orc.writeChLock.Unlock()
 
+	// Tenant-clear coordination. These checks run under the same writeChLock
+	// that serializes commit timestamp assignment, so linearization with a
+	// clear's barrier mark is exact.
+	if txn.tenantClear != nil {
+		// The clear enumerated at txn.readTs. If a tenant write with a newer
+		// commit timestamp has already completed its commit critical section,
+		// the delete batch may miss a key; the caller retries with a fresh
+		// snapshot.
+		if txn.db.tenantClears.activityTs(txn.tenantClear.prefix) > txn.readTs {
+			return nil, errTenantClearRace
+		}
+	} else if err := txn.db.tenantClears.checkWriterConflict(txn); err != nil {
+		return nil, err
+	}
+
 	commitTs, conflict := orc.newCommitTs(txn)
 	if conflict {
 		return nil, ErrConflict
 	}
+
+	if txn.tenantClear != nil {
+		// Publish the barrier mark at the assigned commit timestamp before the
+		// entries are enqueued. Any writer reaching its commit check after this
+		// critical section observes the mark and conflicts when its snapshot is
+		// older than commitTs.
+		txn.db.tenantClears.mark(txn.tenantClear.prefix, commitTs)
+	}
+	// Record commit activity for watched tenant prefixes. This must run while
+	// holding writeChLock so a concurrent clear's race check is ordered against
+	// this commit.
+	txn.db.tenantClears.noteWrites(txn, commitTs)
 
 	keepTogether := true
 	setVersion := func(e *Entry) {
